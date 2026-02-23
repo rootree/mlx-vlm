@@ -1,9 +1,13 @@
 import os
 from io import BytesIO
+from pathlib import Path
 
 import pandas as pd
 import requests
 from PIL import Image, ImageDraw
+
+# Get the directory where this script is located
+SCRIPT_DIR = Path(__file__).parent.absolute()
 
 
 def draw_point(
@@ -49,8 +53,14 @@ def update_navigation_history(
         query: The user's query/task
         response: The system's response/action
         filepath: Path to the screenshot image
-        csv_path: Path to the CSV file (default: navigation_history.csv)
+        csv_path: Path to the CSV file (default: navigation_history.csv in script directory)
     """
+    # Make csv_path relative to script directory if it's not absolute
+    if not os.path.isabs(csv_path):
+        csv_path = SCRIPT_DIR / csv_path
+    else:
+        csv_path = Path(csv_path)
+
     # Create new row as a DataFrame
     new_row = pd.DataFrame(
         {"Query": [query], "Response": [str(response)], "Screenshot Path": [filepath]}

@@ -18,6 +18,7 @@ from mlx.utils import tree_flatten
 from PIL import Image, ImageOps
 from transformers import AutoProcessor, PreTrainedTokenizer, PreTrainedTokenizerFast
 
+
 from .models.base import BaseImageProcessor
 from .tokenizer_utils import load_tokenizer
 from .trainer import apply_lora_layers
@@ -396,7 +397,68 @@ def load_processor(
     model_path, add_detokenizer=True, eos_token_ids=None, **kwargs
 ) -> Union[PreTrainedTokenizer, PreTrainedTokenizerFast]:
 
-    processor = AutoProcessor.from_pretrained(model_path, use_fast=True, **kwargs)
+    try:
+        processor = AutoProcessor.from_pretrained(model_path, use_fast=True, **kwargs)
+    except ImportError as e:
+        # Handle missing torchvision for video processor
+        if "Torchvision" in str(e) or "torchvision" in str(e):
+            logging.warning("Torchvision not available, trying to load processor directly without video support...")
+            try:
+                # Try loading Qwen2VLProcessor directly, which should work without video support
+                from transformers import Qwen2VLProcessor
+                logging.info("Attempting to load Qwen2VLProcessor directly...")
+                processor = Qwen2VLProcessor.from_pretrained(model_path, **kwargs)
+                logging.info("Successfully loaded Qwen2VLProcessor directly")
+            except Exception as fallback_error:
+                logging.error(f"Failed to load Qwen2VLProcessor directly: {fallback_error}")
+                # As a last resort, suggest installing torchvision
+                logging.error("Please install torchvision to use this model: pip install torchvision")
+                raise ImportError(
+                    "Failed to load processor. Torchvision is required for video processing components. "
+                    "Please install it with: pip install torchvision"
+                ) from e
+        else:
+            raise
+    except TypeError as e:
+        # Handle transformers 5.0.0rc1 bug: "TypeError: argument of type 'NoneType' is not iterable"
+        if "argument of type 'NoneType' is not iterable" in str(e):
+            logging.warning("Detected transformers 5.0.0rc1 bug. Applying patch...")
+
+            # Import and patch the module
+            try:
+                import sys
+                if 'transformers.models.auto.video_processing_auto' in sys.modules:
+                    video_processing_auto = sys.modules['transformers.models.auto.video_processing_auto']
+
+                    def _patched_video_processor_class_from_name(class_name):
+                        """Patched version that handles None values"""
+                        if class_name is None:
+                            return None
+                        try:
+                            from transformers.models.auto.video_processing_auto import VIDEO_PROCESSOR_MAPPING_NAMES
+                            extractors = VIDEO_PROCESSOR_MAPPING_NAMES
+                            if extractors is None:
+                                return None
+                            if class_name in extractors:
+                                return extractors[class_name]
+                        except:
+                            pass
+                        return None
+
+                    # Apply the patch
+                    video_processing_auto.video_processor_class_from_name = _patched_video_processor_class_from_name
+                    logging.info("Successfully patched video_processing_auto")
+
+                    # Retry loading the processor
+                    processor = AutoProcessor.from_pretrained(model_path, use_fast=True, **kwargs)
+                else:
+                    raise
+            except Exception as patch_error:
+                logging.error(f"Failed to patch: {patch_error}")
+                raise
+        else:
+            raise
+
     if add_detokenizer:
         detokenizer_class = load_tokenizer(model_path, return_tokenizer=False)
 
@@ -769,7 +831,7 @@ def process_inputs(
             break
 
     # Add audio if provided and supported
-    if audio is not None:
+    if audio is not None and len(audio) > 0:
         if "audio" in parameters:
             args["audio"] = audio
         else:
@@ -923,7 +985,7 @@ def prepare_inputs(
     ):
         is_qwen3_omni_moe = True
 
-    if audio is not None:
+    if audio is not None and len(audio) > 0:
         if not isinstance(audio, list):
             audio = [audio]
 

@@ -11,6 +11,7 @@ import mlx.core as mx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
 from huggingface_hub import scan_cache_dir
 from pydantic import BaseModel, ConfigDict, Field
 from typing_extensions import Required, TypeAlias, TypedDict
@@ -39,6 +40,7 @@ MAX_IMAGES = 10  # Maximum number of images to process at once
 # Loading/unloading utilities
 
 model_cache = {}
+model_lock = asyncio.Lock()
 
 
 class FlexibleBaseModel(BaseModel):
@@ -529,8 +531,6 @@ async def responses_endpoint(request: Request):
     openai_request = OpenAIRequest(**body)
 
     try:
-        # Get model, processor, config - loading if necessary
-        model, processor, config = get_cached_model(openai_request.model)
 
         kwargs = {}
 
@@ -601,9 +601,6 @@ async def responses_endpoint(request: Request):
             print("no input")
             raise HTTPException(status_code=400, detail="Missing input.")
 
-        formatted_prompt = apply_chat_template(
-            processor, config, chat_messages, num_images=len(images)
-        )
 
         generated_at = datetime.now().timestamp()
         response_id = f"resp_{uuid.uuid4().hex}"
@@ -613,51 +610,150 @@ async def responses_endpoint(request: Request):
             # Streaming response
             async def stream_generator():
                 token_iterator = None
+                async with model_lock:
+                    try:
+                        model, processor, config = await run_in_threadpool(
+                            get_cached_model, openai_request.model
+                        )
+
+                        formatted_prompt = apply_chat_template(
+                            processor, config, chat_messages, num_images=len(images)
+                        )
+
+                        # Create base response object (to match the openai pipeline)
+                        base_response = OpenAIResponse(
+                            id=response_id,
+                            object="response",
+                            created_at=int(generated_at),
+                            status="in_progress",
+                            instructions=instructions,
+                            max_output_tokens=openai_request.max_output_tokens,
+                            model=openai_request.model,
+                            output=[],
+                            output_text="",
+                            temperature=openai_request.temperature,
+                            top_p=openai_request.top_p,
+                            usage={
+                                "input_tokens": 0,  # get prompt tokens
+                                "output_tokens": 0,
+                                "total_tokens": 0,
+                            },
+                        )
+
+                        # Send response.created event  (to match the openai pipeline)
+                        yield f"event: response.created\ndata: {ResponseCreatedEvent(type='response.created', response=base_response).model_dump_json()}\n\n"
+
+                        # Send response.in_progress event  (to match the openai pipeline)
+                        yield f"event: response.in_progress\ndata: {ResponseInProgressEvent(type='response.in_progress', response=base_response).model_dump_json()}\n\n"
+
+                        # Send response.output_item.added event  (to match the openai pipeline)
+                        message_item = MessageItem(
+                            id=message_id,
+                            type="message",
+                            status="in_progress",
+                            role="assistant",
+                            content=[],
+                        )
+                        yield f"event: response.output_item.added\ndata: {ResponseOutputItemAddedEvent(type='response.output_item.added', output_index=0, item=message_item).model_dump_json()}\n\n"
+
+                        # Send response.content_part.added event
+                        content_part = ContentPartOutputText(
+                            type="output_text", text="", annotations=[]
+                        )
+                        yield f"event: response.content_part.added\ndata: {ResponseContentPartAddedEvent(type='response.content_part.added', item_id=message_id, output_index=0, content_index=0, part=content_part).model_dump_json()}\n\n"
+
+                        # Stream text deltas
+                        token_iterator = stream_generate(
+                            model=model,
+                            processor=processor,
+                            prompt=formatted_prompt,
+                            image=images,
+                            temperature=openai_request.temperature,
+                            max_tokens=openai_request.max_output_tokens,
+                            top_p=openai_request.top_p,
+                            **kwargs,
+                        )
+
+                        full_text = ""
+                        for chunk in token_iterator:
+                            if chunk is None or not hasattr(chunk, "text"):
+                                continue
+
+                            delta = chunk.text
+                            full_text += delta
+
+                            usage_stats = {
+                                "input_tokens": chunk.prompt_tokens,
+                                "output_tokens": chunk.generation_tokens,
+                            }
+
+                            # Send response.output_text.delta event
+                            yield f"event: response.output_text.delta\ndata: {ResponseOutputTextDeltaEvent(type='response.output_text.delta', item_id=message_id, output_index=0, content_index=0, delta=delta).model_dump_json()}\n\n"
+                            await asyncio.sleep(0.01)
+
+                        # Send response.output_text.done event (to match the openai pipeline)
+                        yield f"event: response.output_text.done\ndata: {ResponseOutputTextDoneEvent(type='response.output_text.done', item_id=message_id, output_index=0, content_index=0, text=full_text).model_dump_json()}\n\n"
+
+                        # Send response.content_part.done event (to match the openai pipeline)
+                        final_content_part = ContentPartOutputText(
+                            type="output_text", text=full_text, annotations=[]
+                        )
+                        yield f"event: response.content_part.done\ndata: {ResponseContentPartDoneEvent(type='response.content_part.done', item_id=message_id, output_index=0, content_index=0, part=final_content_part).model_dump_json()}\n\n"
+
+                        # Send response.output_item.done event (to match the openai pipeline)
+                        final_message_item = MessageItem(
+                            id=message_id,
+                            type="message",
+                            status="completed",
+                            role="assistant",
+                            content=[final_content_part],
+                        )
+                        yield f"event: response.output_item.done\ndata: {ResponseOutputItemDoneEvent(type='response.output_item.done', output_index=0, item=final_message_item).model_dump_json()}\n\n"
+
+                        # Send response.completed event (to match the openai pipeline)
+                        completed_response = base_response.model_copy(
+                            update={
+                                "status": "completed",
+                                "output": [final_message_item],
+                                "usage": {
+                                    "input_tokens": usage_stats["input_tokens"],
+                                    "output_tokens": usage_stats["output_tokens"],
+                                    "total_tokens": usage_stats["input_tokens"]
+                                    + usage_stats["output_tokens"],
+                                },
+                            }
+                        )
+                        yield f"event: response.completed\ndata: {ResponseCompletedEvent(type='response.completed', response=completed_response).model_dump_json()}\n\n"
+
+                    except Exception as e:
+                        print(f"Error during stream generation: {e}")
+                        traceback.print_exc()
+                        error_data = json.dumps({"error": str(e)})
+                        yield f"data: {error_data}\n\n"
+
+                    finally:
+                        mx.clear_cache()
+                        gc.collect()
+                        print("Stream finished, cleared cache.")
+
+            return StreamingResponse(stream_generator(), media_type="text/event-stream")
+
+        else:
+            # Non-streaming response
+            async with model_lock:
                 try:
-                    # Create base response object (to match the openai pipeline)
-                    base_response = OpenAIResponse(
-                        id=response_id,
-                        object="response",
-                        created_at=int(generated_at),
-                        status="in_progress",
-                        instructions=instructions,
-                        max_output_tokens=openai_request.max_output_tokens,
-                        model=openai_request.model,
-                        output=[],
-                        output_text="",
-                        temperature=openai_request.temperature,
-                        top_p=openai_request.top_p,
-                        usage={
-                            "input_tokens": 0,  # get prompt tokens
-                            "output_tokens": 0,
-                            "total_tokens": 0,
-                        },
+                    # Model loading wrapper
+                    model, processor, config = await run_in_threadpool(
+                        get_cached_model, openai_request.model
                     )
 
-                    # Send response.created event  (to match the openai pipeline)
-                    yield f"event: response.created\ndata: {ResponseCreatedEvent(type='response.created', response=base_response).model_dump_json()}\n\n"
-
-                    # Send response.in_progress event  (to match the openai pipeline)
-                    yield f"event: response.in_progress\ndata: {ResponseInProgressEvent(type='response.in_progress', response=base_response).model_dump_json()}\n\n"
-
-                    # Send response.output_item.added event  (to match the openai pipeline)
-                    message_item = MessageItem(
-                        id=message_id,
-                        type="message",
-                        status="in_progress",
-                        role="assistant",
-                        content=[],
+                    formatted_prompt = apply_chat_template(
+                        processor, config, chat_messages, num_images=len(images)
                     )
-                    yield f"event: response.output_item.added\ndata: {ResponseOutputItemAddedEvent(type='response.output_item.added', output_index=0, item=message_item).model_dump_json()}\n\n"
 
-                    # Send response.content_part.added event
-                    content_part = ContentPartOutputText(
-                        type="output_text", text="", annotations=[]
-                    )
-                    yield f"event: response.content_part.added\ndata: {ResponseContentPartAddedEvent(type='response.content_part.added', item_id=message_id, output_index=0, content_index=0, part=content_part).model_dump_json()}\n\n"
-
-                    # Stream text deltas
-                    token_iterator = stream_generate(
+                    # Use generate from generate.py
+                    result = await run_in_threadpool(
+                        generate,
                         model=model,
                         processor=processor,
                         prompt=formatted_prompt,
@@ -665,129 +761,50 @@ async def responses_endpoint(request: Request):
                         temperature=openai_request.temperature,
                         max_tokens=openai_request.max_output_tokens,
                         top_p=openai_request.top_p,
+                        verbose=False,  # stats are passed in the response
                         **kwargs,
                     )
-
-                    full_text = ""
-                    for chunk in token_iterator:
-                        if chunk is None or not hasattr(chunk, "text"):
-                            continue
-
-                        delta = chunk.text
-                        full_text += delta
-
-                        usage_stats = {
-                            "input_tokens": chunk.prompt_tokens,
-                            "output_tokens": chunk.generation_tokens,
-                        }
-
-                        # Send response.output_text.delta event
-                        yield f"event: response.output_text.delta\ndata: {ResponseOutputTextDeltaEvent(type='response.output_text.delta', item_id=message_id, output_index=0, content_index=0, delta=delta).model_dump_json()}\n\n"
-                        await asyncio.sleep(0.01)
-
-                    # Send response.output_text.done event (to match the openai pipeline)
-                    yield f"event: response.output_text.done\ndata: {ResponseOutputTextDoneEvent(type='response.output_text.done', item_id=message_id, output_index=0, content_index=0, text=full_text).model_dump_json()}\n\n"
-
-                    # Send response.content_part.done event (to match the openai pipeline)
-                    final_content_part = ContentPartOutputText(
-                        type="output_text", text=full_text, annotations=[]
-                    )
-                    yield f"event: response.content_part.done\ndata: {ResponseContentPartDoneEvent(type='response.content_part.done', item_id=message_id, output_index=0, content_index=0, part=final_content_part).model_dump_json()}\n\n"
-
-                    # Send response.output_item.done event (to match the openai pipeline)
-                    final_message_item = MessageItem(
-                        id=message_id,
-                        type="message",
-                        status="completed",
-                        role="assistant",
-                        content=[final_content_part],
-                    )
-                    yield f"event: response.output_item.done\ndata: {ResponseOutputItemDoneEvent(type='response.output_item.done', output_index=0, item=final_message_item).model_dump_json()}\n\n"
-
-                    # Send response.completed event (to match the openai pipeline)
-                    completed_response = base_response.model_copy(
-                        update={
-                            "status": "completed",
-                            "output": [final_message_item],
-                            "usage": {
-                                "input_tokens": usage_stats["input_tokens"],
-                                "output_tokens": usage_stats["output_tokens"],
-                                "total_tokens": usage_stats["input_tokens"]
-                                + usage_stats["output_tokens"],
-                            },
-                        }
-                    )
-                    yield f"event: response.completed\ndata: {ResponseCompletedEvent(type='response.completed', response=completed_response).model_dump_json()}\n\n"
-
-                except Exception as e:
-                    print(f"Error during stream generation: {e}")
-                    traceback.print_exc()
-                    error_data = json.dumps({"error": str(e)})
-                    yield f"data: {error_data}\n\n"
-
-                finally:
+                    # Clean up resources
                     mx.clear_cache()
                     gc.collect()
-                    print("Stream finished, cleared cache.")
+                    print("Generation finished, cleared cache.")
 
-            return StreamingResponse(stream_generator(), media_type="text/event-stream")
+                    response = OpenAIResponse(
+                        id=response_id,
+                        object="response",
+                        created_at=int(generated_at),
+                        status="completed",
+                        instructions=instructions,
+                        max_output_tokens=openai_request.max_output_tokens,
+                        model=openai_request.model,
+                        output=[
+                            {
+                                "role": "assistant",
+                                "content": [
+                                    {
+                                        "type": "output_text",
+                                        "text": result.text,
+                                    }
+                                ],
+                            }
+                        ],
+                        output_text=result.text,
+                        temperature=openai_request.temperature,
+                        top_p=openai_request.top_p,
+                        usage={
+                            "input_tokens": result.prompt_tokens,
+                            "output_tokens": result.generation_tokens,
+                            "total_tokens": result.total_tokens,
+                        },
+                    )
+                    return response
 
-        else:
-            # Non-streaming response
-            try:
-                # Use generate from generate.py
-                result = generate(
-                    model=model,
-                    processor=processor,
-                    prompt=formatted_prompt,
-                    image=images,
-                    temperature=openai_request.temperature,
-                    max_tokens=openai_request.max_output_tokens,
-                    top_p=openai_request.top_p,
-                    verbose=False,  # stats are passed in the response
-                    **kwargs,
-                )
-                # Clean up resources
-                mx.clear_cache()
-                gc.collect()
-                print("Generation finished, cleared cache.")
-
-                response = OpenAIResponse(
-                    id=response_id,
-                    object="response",
-                    created_at=int(generated_at),
-                    status="completed",
-                    instructions=instructions,
-                    max_output_tokens=openai_request.max_output_tokens,
-                    model=openai_request.model,
-                    output=[
-                        {
-                            "role": "assistant",
-                            "content": [
-                                {
-                                    "type": "output_text",
-                                    "text": result.text,
-                                }
-                            ],
-                        }
-                    ],
-                    output_text=result.text,
-                    temperature=openai_request.temperature,
-                    top_p=openai_request.top_p,
-                    usage={
-                        "input_tokens": result.prompt_tokens,
-                        "output_tokens": result.generation_tokens,
-                        "total_tokens": result.total_tokens,
-                    },
-                )
-                return response
-
-            except Exception as e:
-                print(f"Error during generation: {e}")
-                traceback.print_exc()
-                mx.clear_cache()
-                gc.collect()
-                raise HTTPException(status_code=500, detail=f"Generation failed: {e}")
+                except Exception as e:
+                    print(f"Error during generation: {e}")
+                    traceback.print_exc()
+                    mx.clear_cache()
+                    gc.collect()
+                    raise HTTPException(status_code=500, detail=f"Generation failed: {e}")
 
     except HTTPException as http_exc:
         # Re-raise HTTP exceptions (like model loading failure)
@@ -815,9 +832,6 @@ async def chat_completions_endpoint(request: ChatRequest):
     """
 
     try:
-        # Get model, processor, config - loading if necessary
-        model, processor, config = get_cached_model(request.model, request.adapter_path)
-
         kwargs = {}
 
         if request.resize_shape is not None:
@@ -845,21 +859,115 @@ async def chat_completions_endpoint(request: ChatRequest):
                 if content["type"] == "input_audio":
                     audio.append(content["input_audio"]["data"])
 
-        formatted_prompt = apply_chat_template(
-            processor,
-            config,
-            chat_messages,
-            num_images=len(images),
-            num_audios=len(audio),
-        )
-
         if request.stream:
             # Streaming response
             async def stream_generator():
                 token_iterator = None
+                async with model_lock:
+                    try:
+                        # Get model, processor, config - loading if necessary
+                        # Run in threadpool to avoid blocking loop during load
+                        model, processor, config = await run_in_threadpool(
+                            get_cached_model, request.model, request.adapter_path
+                        )
+
+                        formatted_prompt = apply_chat_template(
+                            processor,
+                            config,
+                            chat_messages,
+                            num_images=len(images),
+                            num_audios=len(audio),
+                        )
+
+                        # Use stream_generate from utils
+                        token_iterator = stream_generate(
+                            model=model,
+                            processor=processor,
+                            prompt=formatted_prompt,
+                            image=images,
+                            audio=audio,
+                            temperature=request.temperature,
+                            max_tokens=request.max_tokens,
+                            top_p=request.top_p,
+                            **kwargs,
+                        )
+
+                        for chunk in token_iterator:
+                            if chunk is None or not hasattr(chunk, "text"):
+                                print("Warning: Received unexpected chunk format:", chunk)
+                                continue
+
+                            # Yield chunks in Server-Sent Events (SSE) format
+                            usage_stats = {
+                                "input_tokens": chunk.prompt_tokens,
+                                "output_tokens": chunk.generation_tokens,
+                                "total_tokens": chunk.prompt_tokens
+                                + chunk.generation_tokens,
+                                "prompt_tps": chunk.prompt_tps,
+                                "generation_tps": chunk.generation_tps,
+                                "peak_memory": chunk.peak_memory,
+                            }
+
+                            choices = [
+                                ChatStreamChoice(
+                                    delta=ChatMessage(role="assistant", content=chunk.text)
+                                )
+                            ]
+                            chunk_data = ChatStreamChunk(
+                                model=request.model, usage=usage_stats, choices=choices
+                            )
+
+                            yield f"data: {chunk_data.model_dump_json()}\n\n"
+                            await asyncio.sleep(
+                                0.01
+                            )  # Small sleep to prevent blocking event loop entirely
+
+                        # Signal stream end
+                        choices = [
+                            ChatStreamChoice(
+                                finish_reason="stop",
+                                delta=ChatMessage(role="assistant", content=""),
+                            )
+                        ]
+                        chunk_data = ChatStreamChunk(
+                            model=request.model, usage=usage_stats, choices=choices
+                        )
+                        yield f"data: {chunk_data.model_dump_json()}\n\n"
+
+                    except Exception as e:
+                        print(f"Error during stream generation: {e}")
+                        traceback.print_exc()
+                        error_data = json.dumps({"error": str(e)})
+                        yield f"data: {error_data}\n\n"
+
+                    finally:
+                        mx.clear_cache()
+                        gc.collect()
+                        print("Stream finished, cleared cache.")
+
+            return StreamingResponse(stream_generator(), media_type="text/event-stream")
+
+        else:
+            # Non-streaming response
+            async with model_lock:
                 try:
-                    # Use stream_generate from utils
-                    token_iterator = stream_generate(
+                    # Get model, processor, config - loading if necessary
+                    model, processor, config = await run_in_threadpool(
+                        get_cached_model, request.model, request.adapter_path
+                    )
+
+                    formatted_prompt = apply_chat_template(
+                        processor,
+                        config,
+                        chat_messages,
+                        num_images=len(images),
+                        num_audios=len(audio),
+                    )
+
+                    # Use generate from generate.py
+                    # Run in threadpool because it is CPU bound and synchronous
+                    gen_result = await run_in_threadpool(
+                        generate,
                         model=model,
                         processor=processor,
                         prompt=formatted_prompt,
@@ -868,119 +976,48 @@ async def chat_completions_endpoint(request: ChatRequest):
                         temperature=request.temperature,
                         max_tokens=request.max_tokens,
                         top_p=request.top_p,
+                        verbose=False,  # Keep API output clean
                         **kwargs,
                     )
-
-                    for chunk in token_iterator:
-                        if chunk is None or not hasattr(chunk, "text"):
-                            print("Warning: Received unexpected chunk format:", chunk)
-                            continue
-
-                        # Yield chunks in Server-Sent Events (SSE) format
-                        usage_stats = {
-                            "input_tokens": chunk.prompt_tokens,
-                            "output_tokens": chunk.generation_tokens,
-                            "total_tokens": chunk.prompt_tokens
-                            + chunk.generation_tokens,
-                            "prompt_tps": chunk.prompt_tps,
-                            "generation_tps": chunk.generation_tps,
-                            "peak_memory": chunk.peak_memory,
-                        }
-
-                        choices = [
-                            ChatStreamChoice(
-                                delta=ChatMessage(role="assistant", content=chunk.text)
-                            )
-                        ]
-                        chunk_data = ChatStreamChunk(
-                            model=request.model, usage=usage_stats, choices=choices
-                        )
-
-                        yield f"data: {chunk_data.model_dump_json()}\n\n"
-                        await asyncio.sleep(
-                            0.01
-                        )  # Small sleep to prevent blocking event loop entirely
-
-                    # Signal stream end
-                    choices = [
-                        ChatStreamChoice(
-                            finish_reason="stop",
-                            delta=ChatMessage(role="assistant", content=""),
-                        )
-                    ]
-                    chunk_data = ChatStreamChunk(
-                        model=request.model, usage=usage_stats, choices=choices
-                    )
-                    yield f"data: {chunk_data.model_dump_json()}\n\n"
-
-                except Exception as e:
-                    print(f"Error during stream generation: {e}")
-                    traceback.print_exc()
-                    error_data = json.dumps({"error": str(e)})
-                    yield f"data: {error_data}\n\n"
-
-                finally:
+                    # Clean up resources
                     mx.clear_cache()
                     gc.collect()
-                    print("Stream finished, cleared cache.")
+                    print("Generation finished, cleared cache.")
 
-            return StreamingResponse(stream_generator(), media_type="text/event-stream")
-
-        else:
-            # Non-streaming response
-            try:
-                # Use generate from generate.py
-                gen_result = generate(
-                    model=model,
-                    processor=processor,
-                    prompt=formatted_prompt,
-                    image=images,
-                    audio=audio,
-                    temperature=request.temperature,
-                    max_tokens=request.max_tokens,
-                    top_p=request.top_p,
-                    verbose=False,  # Keep API output clean
-                    **kwargs,
-                )
-                # Clean up resources
-                mx.clear_cache()
-                gc.collect()
-                print("Generation finished, cleared cache.")
-
-                usage_stats = UsageStats(
-                    input_tokens=gen_result.prompt_tokens,
-                    output_tokens=gen_result.generation_tokens,
-                    total_tokens=gen_result.total_tokens,
-                    prompt_tps=gen_result.prompt_tps,
-                    generation_tps=gen_result.generation_tps,
-                    peak_memory=gen_result.peak_memory,
-                )
-
-                choices = [
-                    ChatChoice(
-                        finish_reason="stop",
-                        message=ChatMessage(role="assistant", content=gen_result.text),
+                    usage_stats = UsageStats(
+                        input_tokens=gen_result.prompt_tokens,
+                        output_tokens=gen_result.generation_tokens,
+                        total_tokens=gen_result.total_tokens,
+                        prompt_tps=gen_result.prompt_tps,
+                        generation_tps=gen_result.generation_tps,
+                        peak_memory=gen_result.peak_memory,
                     )
-                ]
-                result = ChatResponse(
-                    model=request.model, usage=usage_stats, choices=choices
-                )
 
-                return result
+                    choices = [
+                        ChatChoice(
+                            finish_reason="stop",
+                            message=ChatMessage(role="assistant", content=gen_result.text),
+                        )
+                    ]
+                    result = ChatResponse(
+                        model=request.model, usage=usage_stats, choices=choices
+                    )
 
-            except Exception as e:
-                print(f"Error during generation: {e}")
-                traceback.print_exc()
-                mx.clear_cache()
-                gc.collect()
-                raise HTTPException(status_code=500, detail=f"Generation failed: {e}")
+                    return result
+
+                except Exception as e:
+                    print(f"Error during generation: {e}")
+                    traceback.print_exc()
+                    mx.clear_cache()
+                    gc.collect()
+                    raise HTTPException(status_code=500, detail=f"Generation failed: {e}")
 
     except HTTPException as http_exc:
         # Re-raise HTTP exceptions (like model loading failure)
         raise http_exc
     except Exception as e:
         # Catch unexpected errors
-        print(f"Unexpected error in /generate endpoint: {e}")
+        print(f"Unexpected error in /chat/completions endpoint: {e}")
         traceback.print_exc()
         mx.clear_cache()
         gc.collect()

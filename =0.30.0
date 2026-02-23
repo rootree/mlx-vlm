@@ -1,0 +1,10 @@
+Collecting mlx
+  Downloading mlx-0.30.3-cp314-cp314-macosx_26_0_arm64.whl.metadata (5.8 kB)
+Collecting mlx-metal==0.30.3 (from mlx)
+  Using cached mlx_metal-0.30.3-py3-none-macosx_26_0_arm64.whl.metadata (5.1 kB)
+Downloading mlx-0.30.3-cp314-cp314-macosx_26_0_arm64.whl (571 kB)
+   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 571.7/571.7 kB 18.1 MB/s  0:00:00
+Using cached mlx_metal-0.30.3-py3-none-macosx_26_0_arm64.whl (46.5 MB)
+Installing collected packages: mlx-metal, mlx
+
+Successfully installed mlx-0.30.3 mlx-metal-0.30.3

@@ -3,8 +3,16 @@ import json
 import math
 import os
 import time
-import tkinter as tk
-from tkinter import Label
+
+# Try to import tkinter, but make it optional
+try:
+    import tkinter as tk
+    from tkinter import Label
+    TKINTER_AVAILABLE = True
+except (ImportError, ModuleNotFoundError):
+    TKINTER_AVAILABLE = False
+    print("[Warning] tkinter not available. Visual overlays will be disabled.")
+    print("To enable overlays, install tkinter: brew install python-tk@3.14")
 
 import mlx.core as mx
 import numpy as np
@@ -16,8 +24,7 @@ from pynput.mouse import Controller as MouseController
 from rich import print
 from utils import draw_point, update_navigation_history
 
-from mlx_vlm import load
-from mlx_vlm.utils import generate
+from mlx_vlm import load, generate
 
 min_pixels = 256 * 28 * 28
 max_pixels = 1512 * 982
@@ -57,6 +64,9 @@ def highlight_click(x, y, duration=0.2):
 
 def create_action_overlay(action_type, x, y, color="red", duration=1.0):
     """Create a temporary overlay showing the action type and a red circle"""
+    if not TKINTER_AVAILABLE:
+        return None
+
     root = tk.Tk()
     root.overrideredirect(True)  # Remove window decorations
     root.attributes("-topmost", True)  # Keep on top
@@ -85,6 +95,8 @@ def create_action_overlay(action_type, x, y, color="red", duration=1.0):
 
     # Update the window to show it immediately
     root.update()
+
+    return root
 
     return root
 
@@ -479,7 +491,8 @@ def run_planner(model, processor, screenshot, system_prompt, query, past_actions
         max_tokens=1000,
         verbose=False,
     )
-    return response
+    # Extract text from GenerationResult object
+    return response.text if hasattr(response, 'text') else response
 
 
 def run_gui_agent(
@@ -489,6 +502,7 @@ def run_gui_agent(
     response = run_planner(
         gui_agent, gui_processor, screenshot, system_prompt, query, past_actions
     )
+    # run_planner now returns text string, so just return it
     return response
 
 
@@ -580,7 +594,10 @@ def play_audio(path):
 def main():
     print("[bold blue]Screen Navigation Assistant[/bold blue]")
     print("Press Ctrl+C to quit")
-    model, processor = load("mlx-community/Qwen2.5-VL-7B-Instruct-4bit")
+    model, processor = load(
+        "mlx-community/Qwen2.5-VL-7B-Instruct-4bit",
+        trust_remote_code=True
+    )
     gui_agent, gui_processor = load(
         "mlx-community/ShowUI-2B-bf16",
         processor_kwargs={"min_pixels": min_pixels, "max_pixels": max_pixels},

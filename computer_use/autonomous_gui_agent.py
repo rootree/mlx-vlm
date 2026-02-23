@@ -1,36 +1,187 @@
-# Take a screenshot of the screen
 import json
 import math
 import os
 import time
-import tkinter as tk
-from tkinter import Label
+from collections import deque
+from pathlib import Path
+from typing import Any, Deque, Dict, Optional, Tuple, Union
 
+# ---- Optional UI overlay dependency (Tkinter) ----
+try:
+    import tkinter as tk
+    from tkinter import Label
+
+    TKINTER_AVAILABLE = True
+except (ImportError, ModuleNotFoundError):
+    TKINTER_AVAILABLE = False
+    print("[Warning] tkinter not available. Visual overlays will be disabled.")
+
+# ---- Core runtime dependencies ----
 import mlx.core as mx
 import pyautogui
 import sounddevice as sd
 import soundfile as sf
-from PIL import ImageGrab
+from PIL import Image, ImageChops, ImageDraw, ImageGrab
 from pynput.mouse import Controller as MouseController
 from rich import print
 from rich.prompt import Prompt
-from utils import draw_point, update_navigation_history
 
-from mlx_vlm import load
-from mlx_vlm.utils import generate
+# ---- MLX-VLM model utilities ----
+from mlx_vlm import load, generate
 
-min_pixels = 256 * 28 * 28
-max_pixels = 1512 * 982
+# ---- Model configuration ----
+MODEL_PATH = "mlx-community/Qwen2.5-VL-7B-Instruct-4bit"
 
-WIDTH = 1512
-HEIGHT = 982
+# ---- Processor image-token constraints ----
+MIN_PIXELS = 256 * 28 * 28
+MAX_PIXELS = 1280 * 28 * 28
 
+# ---- Screenshot downscaling for the model ----
+MAX_SCREENSHOT_SIDE = 1280
+
+# ---- Loop control and progress heuristics ----
+SCREEN_CHANGE_DIFF_RATIO_THRESHOLD = 0.004
+REPEAT_ACTION_LIMIT = 3
+NO_PROGRESS_LIMIT = 3
+POST_ACTION_SETTLE_SECONDS = 0.25
+MAX_STEPS = 15
+
+SCRIPT_DIR = Path(__file__).parent.absolute()
 mouse = MouseController()
 
 
-def animate_cursor_movement(start_x, start_y, end_x, end_y, duration=0.3):
-    """Animate the cursor movement with a smooth transition"""
-    steps = 20
+# ---------------------------
+# Config helpers
+# ---------------------------
+
+def cfg_get(cfg: Any, key: str) -> Any:
+    # Dictionary and object config access compatibility
+    if isinstance(cfg, dict):
+        return cfg.get(key)
+    return getattr(cfg, key, None)
+
+
+# ---------------------------
+# Image capture and change detection
+# ---------------------------
+
+def to_rgb(img: Image.Image) -> Image.Image:
+    # Stable RGB format for downstream operations
+    return img.convert("RGB") if img.mode != "RGB" else img
+
+
+def downscale_image(img: Image.Image, max_side: int = MAX_SCREENSHOT_SIDE) -> Image.Image:
+    # Downscale for model input to reduce tokenization and memory pressure
+    img = to_rgb(img)
+    w, h = img.size
+    scale = min(1.0, max_side / float(max(w, h)))
+    if scale >= 1.0:
+        return img
+    new_w = max(1, int(w * scale))
+    new_h = max(1, int(h * scale))
+    return img.resize((new_w, new_h), Image.BICUBIC)
+
+
+def capture_screen_for_model(max_side: int = MAX_SCREENSHOT_SIDE) -> Tuple[Image.Image, Image.Image, float, float]:
+    # Capture full-resolution screen, plus a scaled copy for the model
+    raw = to_rgb(ImageGrab.grab())
+    scaled = downscale_image(raw, max_side=max_side)
+    raw_w, raw_h = raw.size
+    scaled_w, scaled_h = scaled.size
+    scale_x = raw_w / float(scaled_w)
+    scale_y = raw_h / float(scaled_h)
+    return raw, scaled, scale_x, scale_y
+
+
+def screen_change_ratio(img_a: Image.Image, img_b: Image.Image, size: int = 256) -> float:
+    # Compute approximate screen-change ratio on thumbnails
+    a = to_rgb(img_a).resize((size, size), Image.BILINEAR)
+    b = to_rgb(img_b).resize((size, size), Image.BILINEAR)
+    diff = ImageChops.difference(a, b)
+
+    hist = diff.histogram()
+    total = 0
+    count = size * size * 3
+
+    for value, n in enumerate(hist):
+        total += value * n
+
+    return total / float(count * 255.0)
+
+
+# ---------------------------
+# Robust JSON extraction and normalization
+# ---------------------------
+
+def find_first_json_object(text: str) -> Optional[Dict[str, Any]]:
+    # Extract first valid JSON object from an arbitrary string
+    decoder = json.JSONDecoder()
+    for i, ch in enumerate(text):
+        if ch != "{":
+            continue
+        try:
+            obj, _ = decoder.raw_decode(text[i:])
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            continue
+    return None
+
+
+def extract_field(prefix: str, text: str) -> Optional[str]:
+    # Extract lines formatted as "Prefix: value"
+    prefix_l = prefix.lower() + ":"
+    for line in text.splitlines():
+        s = line.strip()
+        if s.lower().startswith(prefix_l):
+            return s.split(":", 1)[-1].strip()
+    return None
+
+
+def normalize_action(action: Optional[str]) -> str:
+    # Normalize action to upper-case command string
+    return (action or "").strip().upper()
+
+
+def normalize_plan(plan: str) -> str:
+    # Normalize common duplicated "Plan: Plan:" formatting
+    p = plan.strip()
+    while p.lower().startswith("plan:"):
+        p = p.split(":", 1)[-1].strip()
+    return p
+
+
+def action_signature(action_data: Dict[str, Any]) -> str:
+    # Create stable signature for repeat-action detection
+    act = normalize_action(str(action_data.get("action", "")))
+    pos = action_data.get("position")
+    val = action_data.get("value")
+
+    if isinstance(pos, list) and len(pos) == 2 and all(isinstance(x, (int, float)) for x in pos):
+        return f"{act}@{int(round(pos[0]))},{int(round(pos[1]))}|{str(val)[:40]}"
+
+    if (
+            isinstance(pos, list)
+            and len(pos) == 2
+            and all(isinstance(p, list) and len(p) == 2 for p in pos)
+            and all(isinstance(x, (int, float)) for p in pos for x in p)
+    ):
+        p1, p2 = pos
+        return (
+            f"{act}@{int(round(p1[0]))},{int(round(p1[1]))}"
+            f"->{int(round(p2[0]))},{int(round(p2[1]))}|{str(val)[:40]}"
+        )
+
+    return f"{act}|{str(val)[:40]}"
+
+
+# ---------------------------
+# Visual overlays and cursor feedback
+# ---------------------------
+
+def animate_cursor_movement(start_x, start_y, end_x, end_y, duration=0.2):
+    # Smooth cursor motion animation
+    steps = 15
     for i in range(steps + 1):
         t = i / steps
         x = start_x + (end_x - start_x) * t
@@ -39,555 +190,594 @@ def animate_cursor_movement(start_x, start_y, end_x, end_y, duration=0.3):
         time.sleep(duration / steps)
 
 
-def highlight_click(x, y, duration=0.2):
-    """Create a visual highlight effect at click position"""
+def highlight_click(x, y, duration=0.1):
+    # Small circular cursor motion at click location
     current_pos = mouse.position
-    # Move to the target position
     animate_cursor_movement(current_pos[0], current_pos[1], x, y)
-    # Perform a small circular motion to highlight
     radius = 5
-    steps = 10
+    steps = 8
     for i in range(steps):
         angle = 2 * 3.14159 * i / steps
         mouse.position = (x + radius * math.cos(angle), y + radius * math.sin(angle))
         time.sleep(duration / steps)
-    # Return to center
     mouse.position = (x, y)
 
 
-def create_action_overlay(action_type, x, y, color="red", duration=1.0):
-    """Create a temporary overlay showing the action type and a red circle"""
-    root = tk.Tk()
-    root.overrideredirect(True)  # Remove window decorations
-    root.attributes("-topmost", True)  # Keep on top
-    root.attributes("-alpha", 0.7)  # Make semi-transparent
-    root.config(bg="black")
+def create_action_overlay(action_type, x, y, color="red", duration=0.8):
+    # Transient overlay label near the action point
+    if not TKINTER_AVAILABLE:
+        return None
+    try:
+        root = tk.Tk()
+        root.overrideredirect(True)
+        root.attributes("-topmost", True)
+        root.attributes("-alpha", 0.7)
+        root.config(bg="black")
+        offset_x, offset_y = 20, 20
+        root.geometry(f"+{x + offset_x}+{y + offset_y}")
+        label = Label(root, text=action_type, fg=color, bg="black", font=("Arial", 12, "bold"))
+        label.pack(padx=10, pady=5)
+        canvas = tk.Canvas(root, width=40, height=40, bg="black", highlightthickness=0)
+        canvas.pack()
+        canvas.create_oval(5, 5, 35, 35, outline=color, width=2)
+        root.after(int(duration * 1000), root.destroy)
+        root.update()
+        return root
+    except Exception:
+        return None
 
-    # Position the window near the action point
-    offset_x, offset_y = 20, 20
-    root.geometry(f"+{x + offset_x}+{y + offset_y}")
 
-    # Create label with action text
-    label = Label(
-        root, text=action_type, fg=color, bg="black", font=("Arial", 12, "bold")
-    )
-    label.pack(padx=10, pady=5)
+def safe_destroy(overlay):
+    # Overlay disposal guard
+    if overlay:
+        try:
+            overlay.destroy()
+        except Exception:
+            pass
 
-    # Create a canvas for the circle
-    canvas = tk.Canvas(root, width=60, height=60, bg="black", highlightthickness=0)
-    canvas.pack()
 
-    # Draw a red circle
-    canvas.create_oval(5, 5, 55, 55, outline=color, width=2)
-
-    # Schedule the window to close after duration
-    root.after(int(duration * 1000), root.destroy)
-
-    # Update the window to show it immediately
-    root.update()
-
-    return root
-
+# ---------------------------
+# Action implementations (real UI control)
+# ---------------------------
 
 def click(position):
-    # position = extract_point(start_box)
-    position = (round(int(position[0])), round(int(position[1])))
-    print("Clicking at position", position)
-
-    # Create overlay showing the action
-    overlay = create_action_overlay("CLICK", position[0], position[1])
-
-    # Animate the cursor movement
-    highlight_click(position[0], position[1])
-    pyautogui.click(x=position[0], y=position[1], interval=0.2, clicks=2, button="left")
-
-    # Keep overlay visible for a moment after action
-    overlay.after(500, overlay.destroy)
-
-
-def left_double(position):
-    # position = extract_point(start_box)
-    position = (round(int(position[0])), round(int(position[1])))
-
-    # Create overlay showing the action
-    overlay = create_action_overlay("DOUBLE CLICK", position[0], position[1])
-
-    # Animate the cursor movement
-    highlight_click(position[0], position[1])
-    pyautogui.doubleClick(x=position[0], y=position[1], interval=0.2)
-
-    # Keep overlay visible for a moment after action
-    overlay.after(500, overlay.destroy)
+    # Mouse click at given screen pixel coordinates
+    x, y = round(int(position[0])), round(int(position[1]))
+    screen_width, screen_height = pyautogui.size()
+    x = min(max(0, x), screen_width - 1)
+    y = min(max(0, y), screen_height - 1)
+    print(f" > Clicking at ({x}, {y})")
+    overlay = create_action_overlayinew_action_overlay("CLICK", x, y)
+    highlight_click(x, y)
+    pyautogui.click(x=x, y=y)
+    if overlay:
+        overlay.after(300, lambda: safe_destroy(overlay))
 
 
 def input_text(position, value):
-    """Input text at the specified position"""
-    x, y = position
-    position = (round(int(x)), round(int(y)))
-
-    # Create overlay showing the action
-    overlay = create_action_overlay("TYPE", position[0], position[1])
-
-    # Animate cursor and perform action
-    highlight_click(position[0], position[1])
-    pyautogui.click(x=position[0], y=position[1])
-    pyautogui.write(value)
-
-    # Keep overlay visible for a moment
-    overlay.after(500, overlay.destroy)
+    # Focus element via click and type text
+    x, y = round(int(position[0])), round(int(position[1]))
+    print(f" > Typing: '{value}'")
+    overlay = create_action_overlay("TYPE", x, y)
+    highlight_click(x, y)
+    pyautogui.click(x=x, y=y)
+    time.sleep(0.2)
+    pyautogui.write(str(value), interval=0.01)
+    if overlay:
+        overlay.after(500, lambda: safe_destroy(overlay))
 
 
 def select(position):
-    """Select at the specified position"""
-    x, y = position
-    position = (round(int(x)), round(int(y)))
-
-    # Create overlay showing the action
-    overlay = create_action_overlay("SELECT", position[0], position[1])
-
-    # Animate cursor and perform action
-    highlight_click(position[0], position[1])
-    pyautogui.click(x=position[0], y=position[1])
-
-    # Keep overlay visible for a moment
-    overlay.after(500, overlay.destroy)
+    # Alias for click
+    click(position)
 
 
 def hover(position):
-    """Hover at the specified position"""
-    x, y = position
-    position = (round(int(x)), round(int(y)))
-
-    # Create overlay showing the action
-    overlay = create_action_overlay("HOVER", position[0], position[1])
-
-    # Animate cursor movement
-    highlight_click(position[0], position[1])
-    pyautogui.moveTo(x=position[0], y=position[1], duration=0.1)
-
-    # Keep overlay visible for a moment
-    overlay.after(500, overlay.destroy)
+    # Hover effect with cursor motion
+    x, y = round(int(position[0])), round(int(position[1]))
+    overlay = create_action_overlay("HOVER", x, y, color="blue")
+    highlight_click(x, y)
+    if overlay:
+        overlay.after(300, lambda: safe_destroy(overlay))
 
 
 def answer(value):
-    """Provide an answer"""
+    # Console response action
+    print(f"[bold cyan]ASSISTANT:[/bold cyan] {value}")
 
 
 def enter():
-    """Perform enter action"""
+    # Enter key press action
+    print(" > Pressing Enter")
     pyautogui.press("enter")
 
 
 def scroll(value):
-    """Scroll in specified direction"""
-    clicks = 20 if value.lower() == "down" else -20
-
-    # Create overlay showing the action
-    overlay = create_action_overlay("SCROLL " + value.upper(), 100, 100)
-
+    # Vertical scroll action
+    direction = str(value).lower()
+    print(f" > Scrolling {direction}")
+    clicks = -10 if "down" in direction else 10
+    if "right" in direction or "left" in direction:
+        return
     pyautogui.scroll(clicks)
-
-    # Keep overlay visible for a moment
-    overlay.after(500, overlay.destroy)
 
 
 def select_text(start_pos, end_pos):
-    """Select text between two positions"""
-    x1, y1 = start_pos
-    x2, y2 = end_pos
-    start_pos = (round(int(x1)), round(int(y1)))
-    end_pos = (round(int(x2)), round(int(y2)))
-
-    # Create overlay showing the action
-    overlay = create_action_overlay("SELECT TEXT", start_pos[0], start_pos[1])
-
-    # Animate cursor and perform action
-    highlight_click(start_pos[0], start_pos[1])
-    pyautogui.moveTo(x=start_pos[0], y=start_pos[1])
+    # Drag-select text from start to end
+    x1, y1 = round(int(start_pos[0])), round(int(start_pos[1]))
+    x2, y2 = round(int(end_pos[0])), round(int(end_pos[1]))
+    print(f" > Selecting text from ({x1},{y1}) to ({x2},{y2})")
+    overlay = create_action_overlay("SELECT", x1, y1)
+    highlight_click(x1, y1)
+    pyautogui.moveTo(x1, y1)
     pyautogui.mouseDown()
-    highlight_click(end_pos[0], end_pos[1])
-    pyautogui.moveTo(x=end_pos[0], y=end_pos[1])
+    pyautogui.moveTo(x2, y2, duration=0.5)
     pyautogui.mouseUp()
-
-    # Keep overlay visible for a moment
-    overlay.after(500, overlay.destroy)
+    if overlay:
+        overlay.after(300, lambda: safe_destroy(overlay))
 
 
 def copy(text):
-    """Copy specified text"""
+    # Clipboard copy action
     import pyperclip
 
-    pyperclip.copy(text)
+    print(" > Copying text to clipboard")
+    pyperclip.copy(str(text))
 
 
 def finished():
-    """Finish the task"""
-    print("Task completed successfully!")
+    # Terminal output for completion
+    print("[bold green]Task Finished successfully.[/bold green]")
 
 
 def wait():
-    pyautogui.sleep(5)
-
-
-def finished():
-    print("Task completed")
+    # Fixed delay action
+    print(" > Waiting...")
+    time.sleep(3)
 
 
 def call_user():
-    print("Requesting user assistance")
+    # Human intervention request action
+    print("[bold red]I need human help![/bold red]")
 
 
-# Map actions to functions
-action_functions = {
-    "CLICK": {"function": click, "args": ["position"]},
-    "INPUT": {"function": input_text, "args": ["position", "value"]},
-    "SELECT": {"function": select, "args": ["position"]},
-    "HOVER": {"function": hover, "args": ["position"]},
-    "ANSWER": {"function": answer, "args": ["value"]},
-    "ENTER": {"function": enter, "args": []},
-    "SCROLL": {"function": scroll, "args": ["value"]},
-    "SELECT_TEXT": {"function": select_text, "args": ["start_pos", "end_pos"]},
-    "COPY": {"function": copy, "args": ["text"]},
-    "FINISHED": {"function": finished, "args": []},
-    "WAIT": {"function": wait, "args": []},
-    "CALL_USER": {"function": call_user, "args": []},
+ACTION_MAP = {
+    "CLICK": {"func": click, "args": ["position"]},
+    "INPUT": {"func": input_text, "args": ["position", "value"]},
+    "SELECT": {"func": select, "args": ["position"]},
+    "HOVER": {"func": hover, "args": ["position"]},
+    "ANSWER": {"func": answer, "args": ["value"]},
+    "ENTER": {"func": enter, "args": []},
+    "SCROLL": {"func": scroll, "args": ["value"]},
+    "SELECT_TEXT": {"func": select_text, "args": ["start_pos", "end_pos"]},
+    "COPY": {"func": copy, "args": ["text"]},
+    "FINISHED": {"func": finished, "args": []},
+    "WAIT": {"func": wait, "args": []},
+    "CALL_USER": {"func": call_user, "args": []},
 }
 
 
-def build_messages(system_prompt, query, past_actions=[]):
-    messages = [
-        {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
-        {
-            "role": "user",
-            "content": [
-                # {"type": "text", "text": system_prompt},
-                {"type": "text", "text": query}
-            ],
-        },
-    ]
-
-    # Add past action pairs
-    for action in past_actions:
-        # Assistant response
-        messages.append(
-            {"role": "assistant", "content": [{"type": "text", "text": action}]}
-        )
-
-        # User response without image
-        messages.append({"role": "user", "content": []})
-    if len(past_actions) > 0:
-        # Add image to final user message
-        if messages[-1]["role"] == "assistant":
-            messages.append({"role": "user", "content": [{"type": "image"}]})
-        else:
-            messages[-1]["content"] = [{"type": "image"}]
-    else:
-        messages[-1]["content"] += [{"type": "image"}]
-
-    return messages
-
-
-from PIL import ImageDraw
-
-
-def extract_thought_action(response):
-    return (
-        response.split("Thought:")[1].split("Action:")[0].strip(),
-        response.split("Action:")[1],
-    )
-
-
-def extract_point(response):
-    if "<|box_start|>" in response:
-        if "Action:" in response:
-            return (
-                response.split("Action:")[1]
-                .split("```")[0]
-                .split("<|box_start|>")[1]
-                .split("<|box_end|>")[0]
-                .strip("()")
-                .split(",")
-            )
-        else:
-            return (
-                response.split("<|box_start|>")[1]
-                .split("<|box_end|>")[0]
-                .strip("()")
-                .split(",")
-            )
-    else:
-        if "Action:" in response:
-            return (
-                response.split("Action:")[1]
-                .split("start_box='")[1]
-                .split("'")[0]
-                .replace("(", "")
-                .replace(")", "")
-                .split(",")
-            )
-        else:
-            if "(" in response:
-                return response.replace("(", "").replace(")", "").split(",")
-            else:
-                return response.split(",")
-
-
-def draw_point_area(image, point):
-    radius = min(image.width, image.height) // 45
-    x, y = round(point[0] / 1000 * image.width), round(point[1] / 1000 * image.height)
-    ImageDraw.Draw(image).ellipse(
-        (x - radius, y - radius, x + radius, y + radius), outline="red", width=2
-    )
-    ImageDraw.Draw(image).ellipse((x - 2, y - 2, x + 2, y + 2), fill="red")
-    return image
-
+# ---------------------------
+# Prompts: planner and navigator
+# ---------------------------
 
 PLANNER_SYSTEM_PROMPT = """
-    You are a GUI agent. You are given a task and your action history, with screenshots. You need to plan the next action to complete the task.
+Role: GUI agent. Goal: {query}
 
-    ## Output Format
-    ```\nPlan: ...
-    Thought: ...
-    Action: ...\n```
+Environment hints:
+- Platform is macOS. Menu bar is at the top. Dock is typically at the bottom or side.
 
-    ## Action Space
+Constraints:
+- If the last action did not change the screen, avoid repeating the same action and same location.
+- After repeated failures, try a different strategy (different target, scroll, open menu) or request help.
+- If the goal is achieved, output FINISHED.
+- If uncertain after multiple attempts, output CALL_USER.
 
-    1. `CLICK`: Click on an element name
-    2. `INPUT`: Type text at location with value string
-    3. `SELECT`: Select element at location
-    4. `HOVER`: Hover over element at location
-    5. `ANSWER`: Provide answer with value string
-    6. `ENTER`: Press enter key
-    7. `SCROLL`: Scroll screen in direction value (up, down, left, right)
-    8. `SELECT_TEXT`: Select text in location
-    9. `COPY`: Copy specified text value
-    10. `FINISHED`: Use this when the task is completed.
-    11. `WAIT`: Wait for 5 seconds and take a screenshot to check for any changes.
-    12. `CALL_USER`: Submit the task and call the user when the task is unsolvable, or when you need the user's help.
-
-
-    ## Note
-    - The screen's resolution is {max_pixels}.
-    - Use English in `Thought` part.
-    - Summarize your next action (with its target element) in one sentence in `Thought` part.
-    - Use `finished()` when the task is completed.
-    - Use `call_user()` when the task is unsolved after 5 attempts, or when you need the user's help.
-
-    # User Instruction
-    """
-
-
-_NAV_SYSTEM = """You are an assistant trained to navigate the {_APP} screen.
-Given a task instruction, a screen observation, and an action history sequence,
-output the next action and wait for the next observation.
-
-
-Make sure to use a wide range of actions to complete the task.
-
-Here is the action space:
-{_ACTION_SPACE}
+Output format (must match):
+Plan: <Short strategy, 1-2 sentences>
+Action: <CLICK|INPUT|SCROLL|ENTER|ANSWER|FINISHED|CALL_USER>
 """
 
-_NAV_FORMAT = """
-Format the action as a dictionary with the following keys:
-{'action': 'ACTION_TYPE', 'value': 'element', 'position': [x,y]}
+NAV_SYSTEM_PROMPT = """
+Role: GUI navigator.
 
-If value or position is not applicable, set it as `None`.
-Position might be [[x1,y1], [x2,y2]] if the action requires a start and end position.
-Position represents the relative coordinates on the screenshot and should be scaled to a range of 0-1.
+Return JSON only, no extra text.
 
+The JSON must always include:
+- "action": one of ["CLICK","INPUT","SCROLL","ENTER","ANSWER","FINISHED","CALL_USER"]
+- "position": [x,y] for CLICK or INPUT, else null
+- "value": string for INPUT, SCROLL, ANSWER, else null
+
+Coordinates:
+- Use 0-1000 scale relative to the provided screenshot.
+
+Plan:
+{plan}
 """
 
-action_map = {
-    "computer": """
-1. `CLICK`: Click on an element, value is not applicable and the position [x,y] is required.
-2. `INPUT`: Type a string into an element, value is a string to type and the position [x,y] is required.
-3. `SELECT`: Select a value for an element, value is not applicable and the position [x,y] is required.
-4. `HOVER`: Hover on an element, value is not applicable and the position [x,y] is required.
-5. `ANSWER`: Answer the question, value is the answer and the position is not applicable.
-6. `ENTER`: Enter operation, value and position are not applicable.
-7. `SCROLL`: Scroll the screen, value is the direction to scroll and the position is not applicable.
-8. `SELECT_TEXT`: Select some text content, value is not applicable and position [[x1,y1], [x2,y2]] is the start and end position of the select operation.
-9. `COPY`: Copy the text, value is the text to copy and the position is not applicable.
-10. `FINISHED`: The task is finished, value and position are not applicable.
-""",
-}
 
-GUI_AGENT_SYSTEM_PROMPT = _NAV_SYSTEM.format(
-    _APP="computer", _ACTION_SPACE=action_map["computer"]
-)
+# ---------------------------
+# Audio and logging utilities
+# ---------------------------
+
+def play_audio(filename):
+    # Play notification audio if available
+    path = SCRIPT_DIR / "audio" / filename
+    if path.exists():
+        try:
+            data, samplerate = sf.read(str(path))
+            sd.play(data, samplerate)
+            sd.wait()
+        except Exception:
+            pass
 
 
-def save_image_navigation_history(query, screenshot, planner_response, response=None):
+def save_history(
+        query: str,
+        screenshot_scaled: Image.Image,
+        plan: str,
+        action_json: Dict[str, Any],
+        scale_x: float,
+        scale_y: float,
+):
+    # Persist an audit trail plus a screenshot annotated with action position
     try:
-        # Create directory if it doesn't exist
-        os.makedirs("screenshots", exist_ok=True)
-
-        # Generate filename with timestamp
+        screenshots_dir = SCRIPT_DIR / "screenshots"
+        os.makedirs(screenshots_dir, exist_ok=True)
         timestamp = time.strftime("%Y%m%d-%H%M%S")
-        filename = f"screenshot_{timestamp}.png"
-        filepath = os.path.join("screenshots", filename)
+        log_entry = f"Query: {query}\nPlan: {plan}\nAction: {json.dumps(action_json)}"
+        with open(screenshots_dir / "history.txt", "a") as f:
+            f.write(f"--- {timestamp} ---\n{log_entry}\n\n")
 
-        # Check if response is a string (like "finished()" or "call_user()")
-        if isinstance(response, dict):
-            if (
-                not any(
-                    action in planner_response.lower()
-                    for action in ["finished", "call_user", "wait"]
-                )
-                and "position" in response
-                and response["position"] is not None
-            ):
-                screenshot = draw_point(screenshot, point=response["position"])
+        img_copy = screenshot_scaled.copy()
+        draw = ImageDraw.Draw(img_copy)
+        r = 10
 
-        # Update CSV with query, response and image path
-        if response is not None:
-            combined_response = planner_response + "\n" + json.dumps(response)
-        else:
-            combined_response = planner_response
+        pos = action_json.get("position")
+        if isinstance(pos, list) and len(pos) == 2 and all(isinstance(x, (int, float)) for x in pos):
+            sx = pos[0] / scale_x
+            sy = pos[1] / scale_y
+            draw.ellipse((sx - r, sy - r, sx + r, sy + r), outline="red", width=3)
 
-        update_navigation_history(query, combined_response, filepath)
-        print("Updated navigation history")
+        if (
+                isinstance(pos, list)
+                and len(pos) == 2
+                and all(isinstance(p, list) and len(p) == 2 for p in pos)
+                and all(isinstance(x, (int, float)) for p in pos for x in p)
+        ):
+            p1, p2 = pos
+            sx1, sy1 = p1[0] / scale_x, p1[1] / scale_y
+            sx2, sy2 = p2[0] / scale_x, p2[1] / scale_y
+            draw.ellipse((sx1 - r, sy1 - r, sx1 + r, sy1 + r), outline="red", width=3)
+            draw.ellipse((sx2 - r, sy2 - r, sx2 + r, sy2 + r), outline="red", width=3)
+            draw.line((sx1, sy1, sx2, sy2), fill="red", width=3)
 
-        # Save the image
-        screenshot.save(filepath)
-        print(f"Saved image to {filepath}")
+        img_copy.save(screenshots_dir / f"{timestamp}.png")
 
     except Exception as e:
-        print(f"Error saving image: {str(e)}")
-        raise e
+        print(f"[dim]Error saving history: {e}[/dim]")
 
 
-def run_planner(model, processor, screenshot, system_prompt, query, past_actions=[]):
+# ---------------------------
+# Model invocation utilities
+# ---------------------------
 
-    messages = build_messages(
-        system_prompt,
-        query,
-        past_actions,
-    )
-    prompt = processor.apply_chat_template(
-        messages,
-        tokenize=False,
-        add_generation_prompt=True,
-    )
+def run_model(
+        model: Any,
+        processor: Any,
+        image: Image.Image,
+        system_prompt: str,
+        user_text: str,
+        history: Optional[list] = None,
+        max_tokens: int = 256,
+        temperature: float = 0.1,
+):
+    # Single model call using chat template and image slot
+    if history is None:
+        history = []
+
+    messages = [{"role": "system", "content": [{"type": "text", "text": system_prompt}]}]
+
+    if history:
+        hist_text = "Recent attempts:\n" + "\n".join(history[-5:])
+        messages.append({"role": "user", "content": [{"type": "text", "text": hist_text}]})
+
+    messages.append({"role": "user", "content": [{"type": "text", "text": user_text}, {"type": "image"}]})
+
+    prompt = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+
     response = generate(
         model,
         processor,
         prompt,
-        screenshot,
-        temperature=0.1,
-        max_tokens=1000,
+        image,
+        max_tokens=max_tokens,
+        temperature=temperature,
         verbose=False,
     )
     return response
 
 
-def run_gui_agent(
-    gui_agent, gui_processor, screenshot, system_prompt, query, past_actions=[]
-):
-    screenshot = screenshot.resize((1512, 982))
-    response = run_planner(
-        gui_agent, gui_processor, screenshot, system_prompt, query, past_actions
+def scale_position_from_model_to_screen(
+        position: Union[list, None],
+        scaled_w: int,
+        scaled_h: int,
+        scale_x: float,
+        scale_y: float,
+) -> Union[list, None]:
+    # Convert 0-1000 or 0-1 normalized coords to screen pixel coordinates
+    if not position:
+        return None
+
+    def to_scaled_pixels(p):
+        if p[0] > 1 and p[0] <= 1000:
+            return [p[0] / 1000.0 * scaled_w, p[1] / 1000.0 * scaled_h]
+        if p[0] <= 1:
+            return [p[0] * scaled_w, p[1] * scaled_h]
+        return p
+
+    def scaled_to_raw(p_scaled):
+        return [p_scaled[0] * scale_x, p_scaled[1] * scale_y]
+
+    if isinstance(position, list) and len(position) == 2 and isinstance(position[0], list):
+        scaled_positions = [to_scaled_pixels(p) for p in position]
+        return [scaled_to_raw(p) for p in scaled_positions]
+
+    p_scaled = to_scaled_pixels(position)
+    return scaled_to_raw(p_scaled)
+
+
+# ---------------------------
+# Per-step agent logic
+# ---------------------------
+
+def process_step(
+        model: Any,
+        processor: Any,
+        query: str,
+        history: list,
+        recent_action_sigs: Deque[str],
+) -> Tuple[str, bool]:
+    # Screen capture for planning/navigation and for progress checks
+    _, scaled_before, scale_x, scale_y = capture_screen_for_model(max_side=MAX_SCREENSHOT_SIDE)
+    scaled_w, scaled_h = scaled_before.size
+
+    # Planning step (higher-level next action decision)
+    print("\n[dim]--- Planning ---[/dim]")
+    planner_prompt = PLANNER_SYSTEM_PROMPT.format(query=query)
+
+    plan_response = run_model(
+        model,
+        processor,
+        scaled_before,
+        planner_prompt,
+        "Determine the next step.",
+        history=history,
+        max_tokens=192,
+        temperature=0.15,
     )
-    return response
+    plan_text = plan_response if isinstance(plan_response, str) else getattr(plan_response, "text", str(plan_response))
+    plan_text = plan_text.strip()
+    print(f"[bold blue]Plan:[/bold blue] {plan_text}")
 
+    if "FINISHED" in plan_text.upper():
+        return "FINISHED", True
 
-def process_command(model, processor, gui_agent, gui_processor, query, past_actions=[]):
-    # Wait a second before taking screenshot
-    time.sleep(1)
+    if "CALL_USER" in plan_text.upper():
+        call_user()
+        return "FINISHED", True
 
-    # Take screenshot and add to list
-    screenshot = ImageGrab.grab()
-    screenshot = screenshot.resize((1512, 982))
+    plan_line = normalize_plan(extract_field("Plan", plan_text) or plan_text)
+    planner_action = normalize_action(extract_field("Action", plan_text))
 
-    planner_response = run_planner(
-        model, processor, screenshot, PLANNER_SYSTEM_PROMPT, query, past_actions
+    # Navigation step (action JSON production)
+    print("[dim]--- Locating ---[/dim]")
+    nav_prompt = NAV_SYSTEM_PROMPT.format(plan=plan_line)
+
+    action_data: Optional[Dict[str, Any]] = None
+    last_action_text = ""
+
+    # Two attempts: direct JSON, then JSON repair
+    for attempt in range(2):
+        action_response = run_model(
+            model,
+            processor,
+            scaled_before,
+            nav_prompt,
+            "Output JSON only.",
+            history=[],
+            max_tokens=256,
+            temperature=0.0,
+        )
+        action_text = action_response if isinstance(action_response, str) else getattr(action_response, "text", str(action_response))
+        last_action_text = action_text
+
+        action_data = find_first_json_object(action_text)
+        if isinstance(action_data, dict) and "action" in action_data:
+            break
+
+        repair_system = "Return a single valid JSON object only."
+        repair_user = (
+            "Convert the following into a valid JSON object with keys action, position, value. "
+            "Always include action. Return JSON only.\n\n"
+            f"{action_text}"
+        )
+        repair_response = run_model(
+            model,
+            processor,
+            scaled_before,
+            repair_system,
+            repair_user,
+            history=[],
+            max_tokens=192,
+            temperature=0.0,
+        )
+        repair_text = repair_response if isinstance(repair_response, str) else getattr(repair_response, "text", str(repair_response))
+        action_data = find_first_json_object(repair_text)
+        if isinstance(action_data, dict) and "action" in action_data:
+            break
+
+    # Schema validation and fallback behavior
+    if not isinstance(action_data, dict):
+        print(f"[red]Navigator output did not contain a JSON object.[/red]\n{last_action_text}")
+        return f"Failed JSON | plan={plan_line}", False
+
+    if "action" not in action_data:
+        if planner_action:
+            action_data["action"] = planner_action
+        else:
+            print(f"[red]Missing 'action' in JSON and no planner fallback.[/red]\n{action_data}")
+            return f"Failed JSON missing action | plan={plan_line}", False
+
+    act_key = normalize_action(str(action_data.get("action", "")))
+
+    # Basic action whitelist validation
+    if act_key not in ACTION_MAP and act_key not in {"FINISHED", "CALL_USER"}:
+        print(f"[red]Invalid action in JSON:[/red] {act_key}")
+        return f"Invalid action | {act_key} | plan={plan_line}", False
+
+    # Coordinate scaling from model image space to real screen pixels
+    if "position" in action_data and action_data["position"]:
+        action_data["position"] = scale_position_from_model_to_screen(
+            action_data["position"],
+            scaled_w=scaled_w,
+            scaled_h=scaled_h,
+            scale_x=scale_x,
+            scale_y=scale_y,
+        )
+
+    # Repeat action detection (prevents infinite clicking)
+    sig = action_signature(action_data)
+    recent_action_sigs.append(sig)
+    repeats = sum(1 for s in recent_action_sigs if s == sig)
+
+    if repeats >= REPEAT_ACTION_LIMIT and act_key in {"CLICK", "INPUT", "SELECT", "HOVER"}:
+        print(f"[bold red]Repeat guard triggered:[/bold red] {sig}")
+        call_user()
+        return "FINISHED", True
+
+    if act_key == "FINISHED":
+        finished()
+        return "FINISHED", True
+
+    if act_key == "CALL_USER":
+        call_user()
+        return "FINISHED", True
+
+    if act_key not in ACTION_MAP:
+        print(f"[red]Unknown action:[/red] {act_key}")
+        return f"Unknown action | {act_key} | plan={plan_line}", False
+
+    # Execute action with argument mapping
+    func_info = ACTION_MAP[act_key]
+    kwargs: Dict[str, Any] = {}
+
+    if "position" in func_info["args"]:
+        kwargs["position"] = action_data.get("position")
+    if "value" in func_info["args"]:
+        kwargs["value"] = action_data.get("value")
+    if "text" in func_info["args"]:
+        kwargs["text"] = action_data.get("value")
+    if "start_pos" in func_info["args"]:
+        kwargs["start_pos"] = action_data["position"][0]
+        kwargs["end_pos"] = action_data["position"][1]
+
+    func_info["func"](**kwargs)
+
+    # Post-action settle and progress measurement
+    time.sleep(POST_ACTION_SETTLE_SECONDS)
+    _, scaled_after, _, _ = capture_screen_for_model(max_side=MAX_SCREENSHOT_SIDE)
+    diff_ratio = screen_change_ratio(scaled_before, scaled_after)
+    changed = diff_ratio >= SCREEN_CHANGE_DIFF_RATIO_THRESHOLD
+
+    action_data["meta"] = {"screen_changed": changed, "diff_ratio": round(diff_ratio, 6)}
+    save_history(
+        query=query,
+        screenshot_scaled=scaled_before,
+        plan=plan_text,
+        action_json=action_data,
+        scale_x=scale_x,
+        scale_y=scale_y,
     )
-    mx.metal.clear_cache()
-    print("Planner response:\n", planner_response)
-    if any(
-        action in planner_response.lower()
-        for action in ["finished", "call_user", "wait"]
-    ):
-        past_actions.append(planner_response)
-        play_audio("./audio/task_completed.wav")
-        print("Task completed successfully!")
-        screenshot = ImageGrab.grab()
-        screenshot = screenshot.resize((1512, 982))
-        save_image_navigation_history(query, screenshot, planner_response)
-        return past_actions
 
-    response = run_gui_agent(
-        gui_agent,
-        gui_processor,
-        screenshot,
-        GUI_AGENT_SYSTEM_PROMPT,
-        planner_response,
-        past_actions,
-    )
-    mx.metal.clear_cache()
-
-    print("GUI Agent Response:\n", response)
-
-    response = eval(response)
-    if "position" in response and response["position"] is not None:
-        # normalize the values
-        response["position"] = [
-            response["position"][0] * screenshot.width,
-            response["position"][1] * screenshot.height,
-        ]
-
-    action_result = action_functions[response["action"]]
-    values = {arg: response[arg] for arg in action_result["args"]}
-
-    print(f"[green]Executing action:[/green] {response['action']}")
-    action_result["function"](**values)
-
-    save_image_navigation_history(query, screenshot, planner_response, response)
-
-    # Add current action to past actions
-    past_actions.append(planner_response + "\n" + json.dumps(response))
-    return past_actions
+    return f"Executed | plan={plan_line} | action={sig} | changed={changed} | diff={diff_ratio:.6f}", changed
 
 
-def play_audio(path):
-    data, samplerate = sf.read(path)
-    sd.play(data, samplerate)
-    sd.wait()
-
+# ---------------------------
+# Main loop
+# ---------------------------
 
 def main():
-    print("[bold blue]Screen Navigation Assistant[/bold blue]")
-    print("Type 'exit' to quit")
-    model, processor = load("mlx-community/Qwen2.5-VL-7B-Instruct-4bit")
-    gui_agent, gui_processor = load(
-        "mlx-community/ShowUI-2B-bf16",
-        processor_kwargs={"min_pixels": min_pixels, "max_pixels": max_pixels},
+    print("[bold green]MLX GUI Agent Initializing...[/bold green]")
+    print(f"Loading Model: {MODEL_PATH}")
+
+    # Context and attention window restrictions to reduce peak buffer allocation
+    strict_config = {
+        "max_position_embeddings": 4096,
+        "sliding_window": 4096,
+        "use_sliding_window": True,
+    }
+
+    model, processor = load(
+        MODEL_PATH,
+        trust_remote_code=True,
+        processor_kwargs={"min_pixels": MIN_PIXELS, "max_pixels": MAX_PIXELS},
+        model_config=strict_config,
     )
 
-    past_actions = []
-    play_audio("./audio/ask.wav")
-    query = Prompt.ask("\nWhat would you like me to do?")
-    counter = 0
-    play_audio("./audio/ok.wav")
+    cfg = getattr(model, "config", {})
+    print(
+        "Model loaded. "
+        f"max_position_embeddings={cfg_get(cfg, 'max_position_embeddings')}, "
+        f"sliding_window={cfg_get(cfg, 'sliding_window')}, "
+        f"use_sliding_window={cfg_get(cfg, 'use_sliding_window')}"
+    )
+
+    play_audio("ask.wav")
+
     while True:
-        if query.lower() == "exit":
-            break
         try:
-            past_actions = process_command(
-                model, processor, gui_agent, gui_processor, query, past_actions
-            )
+            query = Prompt.ask("\n[bold yellow]What should I do?[/bold yellow] (or 'exit')")
+            if query.lower() in ["exit", "quit"]:
+                break
+
+            play_audio("ok.wav")
+            history: list = []
+            recent_action_sigs: Deque[str] = deque(maxlen=12)
+            no_progress_count = 0
+
+            for i in range(MAX_STEPS):
+                print(f"\n[Step {i + 1}/{MAX_STEPS}]")
+                result, changed = process_step(model, processor, query, history, recent_action_sigs)
+                history.append(result)
+
+                # Cache clear hook for MLX
+                if hasattr(mx, "clear_cache"):
+                    mx.clear_cache()
+
+                if result == "FINISHED":
+                    play_audio("task_completed.wav")
+                    break
+
+                if not changed:
+                    no_progress_count += 1
+                else:
+                    no_progress_count = 0
+
+                # Fail-safe stop after repeated no-progress iterations
+                if no_progress_count >= NO_PROGRESS_LIMIT:
+                    print("[bold red]No progress detected for multiple steps.[/bold red]")
+                    call_user()
+                    play_audio("task_completed.wav")
+                    break
+
+                time.sleep(0.6)
+
+        except KeyboardInterrupt:
+            print("\nStopped.")
+            continue
         except Exception as e:
-            print(f"[red]Error:[/red] {str(e)}")
-            raise e
-        counter += 1
-        if counter % 3 == 0 or any(
-            action in past_actions[-1].lower()
-            for action in ["finished", "call_user", "wait"]
-        ):
-            play_audio("./audio/ask_2.wav")
-            query = Prompt.ask("\nWhat would you like me to do?")
-            past_actions = []
+            print(f"[red]Critical Error:[/red] {e}")
 
 
 if __name__ == "__main__":

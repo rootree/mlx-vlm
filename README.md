@@ -40,6 +40,7 @@ mlx_vlm.generate --model mlx-community/gemma-3n-E2B-it-4bit --max-tokens 100 --p
 
 # Multi-modal generation (Image + Audio)
 mlx_vlm.generate --model mlx-community/gemma-3n-E2B-it-4bit --max-tokens 100 --prompt "Describe what you see and hear" --image /path/to/image.jpg --audio /path/to/audio.wav
+mlx_vlm.generate --model mlx-community/Qwen2.5-VL-7B-Instruct-4bit --max-tokens 11100 --prompt "Return coordinates of the product block" --image /Users/churaiv/Desktop/test.png
 ```
 
 ### Chat UI with Gradio
@@ -345,3 +346,60 @@ MLX-VLM supports fine-tuning models with LoRA and QLoRA.
 ## LoRA & QLoRA
 
 To learn more about LoRA, please refer to the [LoRA.md](./mlx_vlm/LORA.MD) file.
+
+## Troubleshooting
+
+### TypeError: argument of type 'NoneType' is not iterable
+
+If you encounter this error when loading a model:
+
+```
+TypeError: argument of type 'NoneType' is not iterable
+```
+
+This is a known issue with certain versions of the `transformers` library when loading processors. The MLX-VLM library includes automatic fallback handling for this error. If you continue to experience issues, try these solutions **in order**:
+
+1. **Update to transformers 5.0.0rc1 or newer**:
+   ```sh
+   pip install "transformers>=5.0.0rc1"
+   ```
+
+2. **Install the latest mlx-vlm from source**:
+   ```sh
+   pip install --upgrade git+https://github.com/Blaizzy/mlx-vlm.git
+   ```
+
+3. **Clear the Hugging Face cache**:
+   ```sh
+   rm -rf ~/.cache/huggingface/hub
+   ```
+
+4. **Update Python version (if using Python 3.11 or older)**:
+   - This error can also be related to older Python versions
+   - Recommended: Python 3.14 or newer
+   - To recreate your virtual environment with Python 3.14:
+   ```sh
+   # Remove old venv
+   rm -rf .venv
+   
+   # Create new venv with Python 3.14
+   python3.14 -m venv .venv
+   
+   # Activate and install
+   source .venv/bin/activate
+   pip install --upgrade pip
+   pip install mlx-vlm
+   ```
+
+5. **Verify your installation**:
+   ```sh
+   python -c "import mlx_vlm; print('mlx-vlm:', mlx_vlm.__version__)"
+   python -c "import transformers; print('transformers:', transformers.__version__)"
+   ```
+
+If none of these solutions work, please report the issue on the [GitHub repository](https://github.com/Blaizzy/mlx-vlm/issues) with:
+- Your Python version (`python --version`)
+- Your transformers version (`pip show transformers`)
+- Your mlx-vlm version (`pip show mlx-vlm`)
+- The full error traceback
+

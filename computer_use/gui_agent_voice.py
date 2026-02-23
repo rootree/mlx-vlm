@@ -8,8 +8,7 @@ import speech_recognition as sr
 from PIL import ImageGrab
 from utils import draw_point, update_navigation_history
 
-from mlx_vlm import load
-from mlx_vlm.utils import generate
+from mlx_vlm import load, generate
 
 min_pixels = 256 * 28 * 28
 max_pixels = 1512 * 982
@@ -173,7 +172,9 @@ def process_command(model, processor, query, past_actions=[]):
 
     print("Response: ", response)
 
-    response = eval(response)
+    # Extract text from GenerationResult object
+    response_text = response.text if hasattr(response, 'text') else response
+    response = eval(response_text)
     # normalize the values
     response["position"] = [
         response["position"][0] * screenshot.width,
