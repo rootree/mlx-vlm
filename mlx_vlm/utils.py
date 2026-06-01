@@ -37,6 +37,12 @@ MODEL_REMAPPING = {
     "phi4-siglip": "phi4_siglip",
 }
 
+MODEL_IMPORT_FALLBACKS = {
+    # Some model configs use dotted names; normalize them to existing modules.
+    "qwen3.5": "qwen3_5",
+    "qwen3.5_moe": "qwen3_5_moe",
+}
+
 MAX_FILE_SIZE_GB = 5
 
 MODEL_CONVERSION_DTYPES = ["float16", "bfloat16", "float32"]
@@ -101,18 +107,43 @@ def get_model_and_args(config: dict):
     Returns:
         A tuple containing the Model class and the ModelArgs class.
     """
-    model_type = config["model_type"].lower()
+    requested_model_type = config["model_type"].lower()
 
-    model_type = MODEL_REMAPPING.get(model_type, model_type)
+    normalized_model_type = MODEL_REMAPPING.get(requested_model_type, requested_model_type)
+    normalized_model_type = MODEL_IMPORT_FALLBACKS.get(
+        normalized_model_type, normalized_model_type
+    )
 
-    try:
-        arch = importlib.import_module(f"mlx_vlm.models.{model_type}")
-    except ImportError as e:
-        msg = f"Model type {model_type} not supported. Error: {e}"
-        logging.error(msg)
-        raise ValueError(msg)
+    # Try exact module first, then normalized separators, then compatibility aliases.
+    candidates = [normalized_model_type]
+    separator_normalized = normalized_model_type.replace("-", "_").replace(".", "_")
+    if separator_normalized not in candidates:
+        candidates.append(separator_normalized)
 
-    return arch, model_type
+    compatibility_aliases = {
+        # Backward-compat fallback for environments that don't ship dedicated qwen3.5 modules.
+        "qwen3_5": "qwen3_vl",
+        "qwen3_5_moe": "qwen3_vl_moe",
+    }
+    alias = compatibility_aliases.get(separator_normalized)
+    if alias and alias not in candidates:
+        candidates.append(alias)
+
+    import_errors = []
+    for candidate in candidates:
+        try:
+            arch = importlib.import_module(f"mlx_vlm.models.{candidate}")
+            return arch, candidate
+        except ImportError as e:
+            import_errors.append(f"{candidate}: {e}")
+
+    msg = (
+        f"Model type {normalized_model_type} not supported. "
+        f"Tried: {', '.join(candidates)}. Errors: {' | '.join(import_errors)}"
+    )
+    logging.error(msg)
+    raise ValueError(msg)
+
 
 
 def get_model_path(
